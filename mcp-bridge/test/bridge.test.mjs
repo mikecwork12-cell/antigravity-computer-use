@@ -500,9 +500,13 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
   const getAuth = await fetch(authUrl);
   assert.equal(getAuth.status, 200);
   assert.equal(getAuth.headers.get('x-frame-options'), 'DENY');
+  const getCsp = getAuth.headers.get('content-security-policy') || '';
+  assert.ok(!getCsp.includes('form-action'), 'CSP must not restrict cross-origin redirect after POST');
+  assert.match(getCsp, /script-src 'nonce-[^']+'/);
   const html = await getAuth.text();
   const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
   assert.ok(csrfMatch, 'CSRF token present in consent HTML');
+  assert.match(html, /<script nonce="[^"]+">[\s\S]*disabled\s*=\s*true/);
 
   // 4. Wrong pairing passcode returns 403 and issues a fresh CSRF token
   const wrongPost = await fetch(`${baseUrl}/oauth/authorize`, {
@@ -520,7 +524,7 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
   const csrfRetry = /name="csrf_token"\s+value="([^"]+)"/.exec(retryHtml);
   assert.ok(csrfRetry);
 
-  // 5. Correct pairing passcode issues 302 redirect with auth code
+  // 5. Correct pairing passcode issues 303 See Other redirect with auth code and fallback HTML
   const okPost = await fetch(`${baseUrl}/oauth/authorize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -531,12 +535,34 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
-  assert.equal(okPost.status, 302);
+  assert.equal(okPost.status, 303);
+  const postCsp = okPost.headers.get('content-security-policy') || '';
+  assert.ok(!postCsp.includes('form-action'), '303 fallback CSP must not set form-action');
   const location = new URL(okPost.headers.get('location'));
   assert.equal(location.origin + location.pathname, redirectUri);
   assert.equal(location.searchParams.get('state'), 'xyz-state');
   const code = location.searchParams.get('code');
   assert.ok(code);
+  const redirectBody = await okPost.text();
+  assert.match(redirectBody, /window\.location\.replace\(/);
+  assert.match(redirectBody, /Continue to Gemini/);
+
+  // Deny decision also returns 303 with error=access_denied
+  const denyGet = await fetch(authUrl);
+  const denyCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await denyGet.text())[1];
+  const denyPost = await fetch(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      csrf_token: denyCsrf,
+      decision: 'deny',
+    }),
+    redirect: 'manual',
+  });
+  assert.equal(denyPost.status, 303);
+  const denyLocation = new URL(denyPost.headers.get('location'));
+  assert.equal(denyLocation.searchParams.get('error'), 'access_denied');
+  assert.equal(denyLocation.searchParams.get('state'), 'xyz-state');
 
   // 6. Wrong PKCE verifier fails AND consumes single-use code
   const badVerifierToken = await fetch(`${baseUrl}/oauth/token`, {
@@ -565,6 +591,7 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
+  assert.equal(okPost2.status, 303);
   const code2 = new URL(okPost2.headers.get('location')).searchParams.get('code');
 
   const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
@@ -651,6 +678,7 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
+  assert.equal(staticPost.status, 303);
   const staticCode = new URL(staticPost.headers.get('location')).searchParams.get('code');
 
   const basicCreds = Buffer.from(

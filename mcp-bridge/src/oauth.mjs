@@ -200,7 +200,7 @@ function createPersistentStore(dataDir) {
   };
 }
 
-function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMessage }) {
+function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMessage, scriptNonce }) {
   const errorBanner = errorMessage
     ? `<div class="error" role="alert">${escapeHtml(errorMessage)}</div>`
     : '';
@@ -225,12 +225,13 @@ function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMe
     label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
     input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #e6edf3; font-size: 15px; letter-spacing: 0.04em; margin-bottom: 16px; }
     input[type=password]:focus { outline: 2px solid #58a6ff; border-color: #58a6ff; }
-    .actions { display: flex; gap: 10px; }
+    .actions { display: flex; flex-direction: row-reverse; gap: 10px; }
     button { flex: 1; padding: 10px 14px; border-radius: 8px; border: 1px solid transparent; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.65; cursor: wait; }
     .approve { background: #238636; color: #ffffff; }
-    .approve:hover { background: #2ea043; }
+    .approve:hover:not(:disabled) { background: #2ea043; }
     .deny { background: #21262d; color: #e6edf3; border-color: #30363d; }
-    .deny:hover { background: #30363d; }
+    .deny:hover:not(:disabled) { background: #30363d; }
   </style>
 </head>
 <body>
@@ -246,16 +247,74 @@ function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMe
     <div class="safety">
       All native safety controls stay active: per-app approval cards, click-only terminals/IDEs, blocked password managers, and instant <strong>Esc</strong> / <strong>Ctrl+Alt+F12</strong> stop.
     </div>
-    <form method="POST" action="/oauth/authorize">
+    <form id="consent-form" method="POST" action="/oauth/authorize">
       <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
       <label for="passcode">Owner Pairing Passcode</label>
       <input id="passcode" name="passcode" type="password" autocomplete="off" placeholder="XXXX-XXXX-XXXX" autofocus>
       <div class="actions">
-        <button class="deny" type="submit" name="decision" value="deny">Deny</button>
         <button class="approve" type="submit" name="decision" value="approve">Approve</button>
+        <button class="deny" type="submit" name="decision" value="deny">Deny</button>
       </div>
     </form>
   </main>
+  <script nonce="${escapeHtml(scriptNonce)}">
+    (function () {
+      var form = document.getElementById('consent-form');
+      if (!form) return;
+      var submitted = false;
+      form.addEventListener('submit', function (event) {
+        if (submitted) {
+          event.preventDefault();
+          return;
+        }
+        submitted = true;
+        var submitter = event.submitter || form.querySelector('button.approve');
+        if (submitter && submitter.name) {
+          var hidden = document.createElement('input');
+          hidden.type = 'hidden';
+          hidden.name = submitter.name;
+          hidden.value = submitter.value;
+          form.appendChild(hidden);
+        }
+        var buttons = form.querySelectorAll('button[type="submit"]');
+        for (var i = 0; i < buttons.length; i++) {
+          buttons[i].disabled = true;
+        }
+        if (submitter) {
+          submitter.textContent = submitter.value === 'deny' ? 'Denying…' : 'Approving…';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function renderRedirectFallbackHtml({ targetUrl, scriptNonce }) {
+  const safeJsonUrl = JSON.stringify(targetUrl).replaceAll('<', '\\u003c');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Redirecting to Gemini…</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d1117; color: #e6edf3; padding: 20px; }
+    .card { width: 100%; max-width: 440px; background: #161b22; border: 1px solid #30363d; border-radius: 14px; padding: 26px; text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 20px; font-weight: 650; }
+    p { margin: 0 0 18px; color: #9da7b3; font-size: 14px; line-height: 1.5; }
+    a.btn { display: inline-block; padding: 10px 18px; border-radius: 8px; background: #238636; color: #ffffff; text-decoration: none; font-weight: 600; font-size: 14px; }
+    a.btn:hover { background: #2ea043; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Authorization Complete</h1>
+    <p>Redirecting back to Gemini. If your browser did not redirect automatically, click below to finish connecting.</p>
+    <a class="btn" href="${escapeHtml(targetUrl)}">Continue to Gemini</a>
+  </main>
+  <script nonce="${escapeHtml(scriptNonce)}">window.location.replace(${safeJsonUrl});</script>
 </body>
 </html>`;
 }
@@ -359,9 +418,10 @@ export function createOAuthSystem(config) {
     return Array.isArray(client.redirect_uris) && client.redirect_uris.includes(redirectUri);
   };
 
-  const setHtmlSecurityHeaders = (res) => {
+  const setHtmlSecurityHeaders = (res, scriptNonce = null) => {
+    const scriptSrc = scriptNonce ? ` script-src 'nonce-${scriptNonce}';` : '';
     res.set({
-      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline';${scriptSrc} base-uri 'none'; frame-ancestors 'none'`,
       'X-Frame-Options': 'DENY',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
@@ -515,11 +575,14 @@ export function createOAuthSystem(config) {
     });
 
     const redirectHost = new URL(redirectUri).host;
+    const scriptNonce = randomBytes(16).toString('base64');
+    setHtmlSecurityHeaders(res, scriptNonce);
     return res.status(200).send(renderConsentHtml({
       csrfToken,
       clientName: client.client_name,
       redirectHost,
       scope: resolvedScope,
+      scriptNonce,
     }));
   });
 
@@ -541,7 +604,17 @@ export function createOAuthSystem(config) {
       for (const [k, v] of Object.entries(params)) {
         if (v !== undefined && v !== null) target.searchParams.set(k, String(v));
       }
-      return res.redirect(302, target.toString());
+      const targetUrl = target.toString();
+      const outcome = params.code ? 'approved' : (params.error || 'redirect');
+      process.stdout.write(
+        `[oauth] authorize ${outcome} -> ${target.origin}${target.pathname} (client=${consent.clientId})\n`,
+      );
+      const scriptNonce = randomBytes(16).toString('base64');
+      setHtmlSecurityHeaders(res, scriptNonce);
+      res.set('Location', targetUrl);
+      return res.status(303).type('html').send(
+        renderRedirectFallbackHtml({ targetUrl, scriptNonce }),
+      );
     };
 
     if (req.body?.decision === 'deny') {
@@ -565,12 +638,15 @@ export function createOAuthSystem(config) {
         ...consent,
         expiresAt: Date.now() + CONSENT_TTL_MS,
       });
+      const scriptNonce = randomBytes(16).toString('base64');
+      setHtmlSecurityHeaders(res, scriptNonce);
       return res.status(403).send(renderConsentHtml({
         csrfToken: nextCsrf,
         clientName: consent.clientName,
         redirectHost: new URL(consent.redirectUri).host,
         scope: consent.scope,
         errorMessage: 'Incorrect Owner Pairing Passcode. Check your terminal banner and try again.',
+        scriptNonce,
       }));
     }
 
