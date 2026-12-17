@@ -128,6 +128,28 @@ if ($LASTEXITCODE -ne 0) {
 }
 $creds = $credsJson | ConvertFrom-Json
 
+$healthUrl = "http://127.0.0.1:$Port/health"
+$existingBridge = $false
+try {
+    $null = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 1
+    $existingBridge = $true
+} catch {
+    $existingBridge = $false
+}
+if ($existingBridge) {
+    throw "Port $Port already has an older MCP bridge responding at $healthUrl. Close the existing bridge window or run 'Get-Process node | Stop-Process', then try again (or pass -Port <other>)."
+}
+
+$gitCommit = ''
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    try {
+        $sha = (& git -C $RepoRoot rev-parse --short HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($sha)) {
+            $gitCommit = $sha.Trim()
+        }
+    } catch {}
+}
+
 $tunnelProc = $null
 $nodeProc = $null
 $tailscaleStarted = $false
@@ -211,9 +233,11 @@ try {
     }
 
     # 7. Start local MCP HTTP bridge server
+    $bootId = [guid]::NewGuid().ToString('N')
     $env:MCP_PORT = [string]$Port
     $env:PUBLIC_BASE_URL = $publicBaseUrl
     $env:AGCU_PERMISSION_MODE = 'standalone'
+    $env:MCP_BOOT_ID = $bootId
 
     Write-Host "Starting MCP HTTP Bridge on http://127.0.0.1:$Port/mcp ..." -ForegroundColor Gray
     $nodeProc = Start-Process -FilePath 'node' `
@@ -221,7 +245,6 @@ try {
         -WorkingDirectory $RepoRoot `
         -NoNewWindow -PassThru
 
-    $healthUrl = "http://127.0.0.1:$Port/health"
     $healthDeadline = (Get-Date).AddSeconds(15)
     $healthy = $false
     while ((Get-Date) -lt $healthDeadline) {
@@ -230,7 +253,7 @@ try {
         }
         try {
             $resp = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2
-            if ($resp.ok -eq $true) {
+            if ($resp.ok -eq $true -and $resp.boot_id -eq $bootId) {
                 $healthy = $true
                 break
             }
@@ -239,7 +262,7 @@ try {
         }
     }
     if (-not $healthy) {
-        throw "MCP bridge failed health check at $healthUrl"
+        throw "MCP bridge failed health check at $healthUrl (or another process owns port $Port)."
     }
 
     # 8. Print clear setup banner
@@ -248,6 +271,9 @@ try {
     Write-Host "  GEMINI DESKTOP MCP BRIDGE IS READY" -ForegroundColor Green
     Write-Host "==================================================================" -ForegroundColor Green
     Write-Host ""
+    if (-not [string]::IsNullOrWhiteSpace($gitCommit)) {
+        Write-Host "  Bridge Build:          $gitCommit" -ForegroundColor Gray
+    }
     Write-Host "  MCP Server URL:        $publicBaseUrl/mcp" -ForegroundColor White
     Write-Host "  Owner Pairing Code:    $($creds.ownerPairingCode)" -ForegroundColor Yellow
     Write-Host ""

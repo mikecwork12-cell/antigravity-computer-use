@@ -15,7 +15,7 @@ await new Promise((resolve, reject) => {
   server.listen(config.port, '127.0.0.1', resolve);
 });
 
-process.stderr.write(
+process.stdout.write(
   `[mcp-bridge] listening on http://127.0.0.1:${config.port}/mcp (public=${config.publicBaseUrl}/mcp)\n`,
 );
 

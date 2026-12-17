@@ -200,7 +200,7 @@ function createPersistentStore(dataDir) {
   };
 }
 
-function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMessage, scriptNonce }) {
+function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMessage }) {
   const errorBanner = errorMessage
     ? `<div class="error" role="alert">${escapeHtml(errorMessage)}</div>`
     : '';
@@ -257,7 +257,7 @@ function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMe
       </div>
     </form>
   </main>
-  <script nonce="${escapeHtml(scriptNonce)}">
+  <script>
     (function () {
       var form = document.getElementById('consent-form');
       if (!form) return;
@@ -290,13 +290,15 @@ function renderConsentHtml({ csrfToken, clientName, redirectHost, scope, errorMe
 </html>`;
 }
 
-function renderRedirectFallbackHtml({ targetUrl, scriptNonce }) {
+function renderRedirectHtml({ targetUrl, outcome }) {
   const safeJsonUrl = JSON.stringify(targetUrl).replaceAll('<', '\\u003c');
+  const heading = outcome === 'approved' ? 'Authorization Complete' : 'Authorization Denied';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="refresh" content="0;url=${escapeHtml(targetUrl)}">
   <title>Redirecting to Gemini…</title>
   <style>
     :root { color-scheme: dark; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
@@ -310,11 +312,11 @@ function renderRedirectFallbackHtml({ targetUrl, scriptNonce }) {
 </head>
 <body>
   <main class="card">
-    <h1>Authorization Complete</h1>
+    <h1>${heading}</h1>
     <p>Redirecting back to Gemini. If your browser did not redirect automatically, click below to finish connecting.</p>
-    <a class="btn" href="${escapeHtml(targetUrl)}">Continue to Gemini</a>
+    <a id="continue-link" class="btn" href="${escapeHtml(targetUrl)}">Continue to Gemini</a>
   </main>
-  <script nonce="${escapeHtml(scriptNonce)}">window.location.replace(${safeJsonUrl});</script>
+  <script>window.location.replace(${safeJsonUrl});</script>
 </body>
 </html>`;
 }
@@ -418,13 +420,16 @@ export function createOAuthSystem(config) {
     return Array.isArray(client.redirect_uris) && client.redirect_uris.includes(redirectUri);
   };
 
-  const setHtmlSecurityHeaders = (res, scriptNonce = null) => {
-    const scriptSrc = scriptNonce ? ` script-src 'nonce-${scriptNonce}';` : '';
+  const logOAuth = (msg) => {
+    process.stdout.write(`[oauth] ${msg}\n`);
+  };
+
+  const setHtmlSecurityHeaders = (res) => {
     res.set({
-      'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline';${scriptSrc} base-uri 'none'; frame-ancestors 'none'`,
       'X-Frame-Options': 'DENY',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
     });
   };
 
@@ -459,6 +464,7 @@ export function createOAuthSystem(config) {
   router.post('/oauth/register', (req, res) => {
     const ip = clientIp(req);
     if (!registerLimiter.record(ip)) {
+      logOAuth('register -> 429 rate_limited');
       return res.status(429).json({
         error: 'too_many_requests',
         error_description: 'Client registration rate limit exceeded. Try again later.',
@@ -468,6 +474,7 @@ export function createOAuthSystem(config) {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const redirectUris = body.redirect_uris;
     if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.length > 10) {
+      logOAuth('register -> 400 invalid_redirect_uri (empty)');
       return res.status(400).json({
         error: 'invalid_redirect_uri',
         error_description: 'redirect_uris must be a non-empty array of 1 to 10 URIs.',
@@ -475,6 +482,7 @@ export function createOAuthSystem(config) {
     }
     for (const uri of redirectUris) {
       if (!isAllowedRedirectUri(uri, config.extraRedirectOrigins)) {
+        logOAuth(`register -> 400 invalid_redirect_uri (${String(uri).slice(0, 120)})`);
         return res.status(400).json({
           error: 'invalid_redirect_uri',
           error_description: `Redirect URI is not on the trusted allowlist: ${String(uri)}`,
@@ -486,6 +494,7 @@ export function createOAuthSystem(config) {
       ? body.token_endpoint_auth_method
       : 'none';
     if (!['none', 'client_secret_post', 'client_secret_basic'].includes(authMethod)) {
+      logOAuth('register -> 400 invalid_client_metadata');
       return res.status(400).json({
         error: 'invalid_client_metadata',
         error_description: 'Unsupported token_endpoint_auth_method.',
@@ -510,6 +519,7 @@ export function createOAuthSystem(config) {
       client_id_issued_at: issuedAt,
     });
 
+    logOAuth(`register -> 201 client=${clientId} auth=${authMethod}`);
     const response = {
       client_id: clientId,
       ...(rawSecret ? { client_secret: rawSecret, client_secret_expires_at: 0 } : {}),
@@ -541,18 +551,23 @@ export function createOAuthSystem(config) {
 
     const client = resolveClient(typeof clientId === 'string' ? clientId : '');
     if (!client) {
+      logOAuth(`authorize GET -> 400 unknown_client (${String(clientId || '')})`);
       return res.status(400).send(renderSimpleErrorHtml('Unknown OAuth Client', 'The requested client_id is not registered.'));
     }
     if (typeof redirectUri !== 'string' || !isRedirectAllowedForClient(client, redirectUri)) {
+      logOAuth(`authorize GET -> 400 invalid_redirect_uri (client=${client.client_id})`);
       return res.status(400).send(renderSimpleErrorHtml('Invalid Redirect URI', 'The redirect_uri is missing or not allowed for this client.'));
     }
     if (responseType !== 'code') {
+      logOAuth(`authorize GET -> 400 unsupported_response_type (client=${client.client_id})`);
       return res.status(400).send(renderSimpleErrorHtml('Unsupported Response Type', 'Only response_type=code is supported.'));
     }
     if (client.token_endpoint_auth_method === 'none' && (typeof codeChallenge !== 'string' || !codeChallenge)) {
+      logOAuth(`authorize GET -> 400 pkce_required (client=${client.client_id})`);
       return res.status(400).send(renderSimpleErrorHtml('PKCE Required', 'Public OAuth clients must provide a code_challenge.'));
     }
     if (codeChallenge && codeChallengeMethod !== 'S256') {
+      logOAuth(`authorize GET -> 400 invalid_pkce_method (client=${client.client_id})`);
       return res.status(400).send(renderSimpleErrorHtml('Invalid PKCE Method', 'Only code_challenge_method=S256 is supported.'));
     }
 
@@ -574,15 +589,13 @@ export function createOAuthSystem(config) {
       expiresAt: Date.now() + CONSENT_TTL_MS,
     });
 
-    const redirectHost = new URL(redirectUri).host;
-    const scriptNonce = randomBytes(16).toString('base64');
-    setHtmlSecurityHeaders(res, scriptNonce);
+    const parsedRedirect = new URL(redirectUri);
+    logOAuth(`authorize GET -> 200 client=${client.client_id} redirect=${parsedRedirect.origin}${parsedRedirect.pathname}`);
     return res.status(200).send(renderConsentHtml({
       csrfToken,
       clientName: client.client_name,
-      redirectHost,
+      redirectHost: parsedRedirect.host,
       scope: resolvedScope,
-      scriptNonce,
     }));
   });
 
@@ -596,6 +609,7 @@ export function createOAuthSystem(config) {
     pendingConsents.delete(csrfToken);
 
     if (!consent || consent.expiresAt <= Date.now()) {
+      logOAuth('authorize POST -> 400 session_expired');
       return res.status(400).send(renderSimpleErrorHtml('Session Expired', 'This authorization form expired or was already submitted. Start the connection again in Gemini.'));
     }
 
@@ -606,14 +620,9 @@ export function createOAuthSystem(config) {
       }
       const targetUrl = target.toString();
       const outcome = params.code ? 'approved' : (params.error || 'redirect');
-      process.stdout.write(
-        `[oauth] authorize ${outcome} -> ${target.origin}${target.pathname} (client=${consent.clientId})\n`,
-      );
-      const scriptNonce = randomBytes(16).toString('base64');
-      setHtmlSecurityHeaders(res, scriptNonce);
-      res.set('Location', targetUrl);
-      return res.status(303).type('html').send(
-        renderRedirectFallbackHtml({ targetUrl, scriptNonce }),
+      logOAuth(`authorize POST ${outcome} -> ${target.origin}${target.pathname} (client=${consent.clientId})`);
+      return res.status(200).type('html').send(
+        renderRedirectHtml({ targetUrl, outcome }),
       );
     };
 
@@ -627,6 +636,7 @@ export function createOAuthSystem(config) {
 
     const ip = clientIp(req);
     if (authFailLimiter.isLimited(ip)) {
+      logOAuth(`authorize POST -> 429 rate_limited (client=${consent.clientId})`);
       return res.status(429).send(renderSimpleErrorHtml('Too Many Attempts', 'Too many incorrect pairing passcodes. Wait 15 minutes before retrying.'));
     }
 
@@ -638,15 +648,13 @@ export function createOAuthSystem(config) {
         ...consent,
         expiresAt: Date.now() + CONSENT_TTL_MS,
       });
-      const scriptNonce = randomBytes(16).toString('base64');
-      setHtmlSecurityHeaders(res, scriptNonce);
+      logOAuth(`authorize POST -> 403 invalid_passcode (client=${consent.clientId})`);
       return res.status(403).send(renderConsentHtml({
         csrfToken: nextCsrf,
         clientName: consent.clientName,
         redirectHost: new URL(consent.redirectUri).host,
         scope: consent.scope,
         errorMessage: 'Incorrect Owner Pairing Passcode. Check your terminal banner and try again.',
-        scriptNonce,
       }));
     }
 
@@ -676,12 +684,14 @@ export function createOAuthSystem(config) {
       Pragma: 'no-cache',
     });
 
+    const grantType = req.body?.grant_type;
     const auth = extractClientAuth(req);
     if (auth.error) {
+      logOAuth(`token grant=${String(grantType || 'unknown')} client=unknown -> 400 invalid_request`);
       return res.status(400).json({ error: 'invalid_request', error_description: auth.error });
     }
 
-    const grantType = req.body?.grant_type;
+    const clientLogId = auth.clientId || 'unknown';
     const client = resolveClient(auth.clientId || '');
 
     const verifyConfidentialSecret = (resolvedClient) => {
@@ -697,6 +707,7 @@ export function createOAuthSystem(config) {
       authCodes.delete(code);
 
       if (!entry || entry.expiresAt <= Date.now()) {
+        logOAuth(`token grant=authorization_code client=${clientLogId} -> 400 invalid_grant`);
         return res.status(400).json({
           error: 'invalid_grant',
           error_description: 'Authorization code is invalid, expired, or already used.',
@@ -705,12 +716,14 @@ export function createOAuthSystem(config) {
 
       const effectiveClient = client || resolveClient(entry.clientId);
       if (!client || client.client_id !== entry.clientId) {
+        logOAuth(`token grant=authorization_code client=${clientLogId} -> 401 invalid_client`);
         return res.status(401).json({
           error: 'invalid_client',
           error_description: 'Client authentication failed or client_id does not match code.',
         });
       }
       if (!verifyConfidentialSecret(effectiveClient)) {
+        logOAuth(`token grant=authorization_code client=${client.client_id} -> 401 invalid_secret`);
         return res.status(401).json({
           error: 'invalid_client',
           error_description: 'Invalid client_secret.',
@@ -719,6 +732,7 @@ export function createOAuthSystem(config) {
 
       const redirectUri = typeof req.body?.redirect_uri === 'string' ? req.body.redirect_uri : '';
       if (redirectUri !== entry.redirectUri) {
+        logOAuth(`token grant=authorization_code client=${client.client_id} -> 400 redirect_uri_mismatch`);
         return res.status(400).json({
           error: 'invalid_grant',
           error_description: 'redirect_uri mismatch.',
@@ -728,6 +742,7 @@ export function createOAuthSystem(config) {
       if (entry.codeChallenge) {
         const verifier = typeof req.body?.code_verifier === 'string' ? req.body.code_verifier : '';
         if (!verifier || !constantTimeEqual(sha256Base64Url(verifier), entry.codeChallenge)) {
+          logOAuth(`token grant=authorization_code client=${client.client_id} -> 400 pkce_failed`);
           return res.status(400).json({
             error: 'invalid_grant',
             error_description: 'PKCE code_verifier verification failed.',
@@ -745,6 +760,7 @@ export function createOAuthSystem(config) {
         resource: entry.resource,
       });
 
+      logOAuth(`token grant=authorization_code client=${entry.clientId} -> 200`);
       return res.status(200).json({
         access_token: accessToken,
         token_type: 'Bearer',
@@ -758,6 +774,7 @@ export function createOAuthSystem(config) {
       const rawRefresh = typeof req.body?.refresh_token === 'string' ? req.body.refresh_token : '';
       const refreshEntry = store.findRefreshToken(rawRefresh);
       if (!refreshEntry) {
+        logOAuth(`token grant=refresh_token client=${clientLogId} -> 400 invalid_grant`);
         return res.status(400).json({
           error: 'invalid_grant',
           error_description: 'Refresh token is invalid or expired.',
@@ -766,12 +783,15 @@ export function createOAuthSystem(config) {
 
       const tokenClient = resolveClient(refreshEntry.clientId);
       if (!tokenClient) {
+        logOAuth(`token grant=refresh_token client=${refreshEntry.clientId} -> 401 unknown_client`);
         return res.status(401).json({ error: 'invalid_client', error_description: 'Unknown client.' });
       }
       if (auth.clientId && auth.clientId !== tokenClient.client_id) {
+        logOAuth(`token grant=refresh_token client=${clientLogId} -> 401 client_id_mismatch`);
         return res.status(401).json({ error: 'invalid_client', error_description: 'client_id mismatch.' });
       }
       if (tokenClient.token_endpoint_auth_method !== 'none' && !verifyConfidentialSecret(tokenClient)) {
+        logOAuth(`token grant=refresh_token client=${tokenClient.client_id} -> 401 invalid_secret`);
         return res.status(401).json({ error: 'invalid_client', error_description: 'Invalid client_secret.' });
       }
 
@@ -784,6 +804,7 @@ export function createOAuthSystem(config) {
         resource: refreshEntry.resource,
       });
 
+      logOAuth(`token grant=refresh_token client=${refreshEntry.clientId} -> 200`);
       // Return the same refresh token so clients that keep only the first
       // refresh token (like Gemini Custom Apps) survive repeated refreshes.
       return res.status(200).json({
@@ -795,6 +816,7 @@ export function createOAuthSystem(config) {
       });
     }
 
+    logOAuth(`token grant=${String(grantType || 'unknown')} client=${clientLogId} -> 400 unsupported_grant_type`);
     return res.status(400).json({
       error: 'unsupported_grant_type',
       error_description: 'Supported grant_types: authorization_code, refresh_token.',

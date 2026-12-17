@@ -399,12 +399,20 @@ async function startTestServer(t, { envOverrides = {}, rateLimits } = {}) {
 }
 
 test('health, DNS-rebinding Host guard, 401 discovery, and RFC 9728/8414 metadata', async (t) => {
+  const prevBootId = process.env.MCP_BOOT_ID;
+  process.env.MCP_BOOT_ID = 'test-boot-123';
+  t.after(() => {
+    if (prevBootId === undefined) delete process.env.MCP_BOOT_ID;
+    else process.env.MCP_BOOT_ID = prevBootId;
+  });
+
   const { baseUrl, config } = await startTestServer(t);
 
   const health = await fetch(`${baseUrl}/health`);
   assert.equal(health.status, 200);
   const healthJson = await health.json();
   assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.boot_id, 'test-boot-123');
   assert(!JSON.stringify(healthJson).includes(config.bearerToken));
 
   // Unauthenticated /mcp must reject with 401 + RFC 9728 resource_metadata
@@ -500,13 +508,28 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
   const getAuth = await fetch(authUrl);
   assert.equal(getAuth.status, 200);
   assert.equal(getAuth.headers.get('x-frame-options'), 'DENY');
-  const getCsp = getAuth.headers.get('content-security-policy') || '';
-  assert.ok(!getCsp.includes('form-action'), 'CSP must not restrict cross-origin redirect after POST');
-  assert.match(getCsp, /script-src 'nonce-[^']+'/);
+  assert.equal(getAuth.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(getAuth.headers.get('content-security-policy'), null);
   const html = await getAuth.text();
   const csrfMatch = /name="csrf_token"\s+value="([^"]+)"/.exec(html);
   assert.ok(csrfMatch, 'CSRF token present in consent HTML');
-  assert.match(html, /<script nonce="[^"]+">[\s\S]*disabled\s*=\s*true/);
+  assert.match(html, /<script>[\s\S]*disabled\s*=\s*true/);
+
+  const extractRedirectUrl = (body) => {
+    const linkMatch = /id="continue-link"[^>]*href="([^"]+)"/.exec(body);
+    assert.ok(linkMatch, 'Continue to Gemini link present in redirect HTML');
+    const decodedUrl = linkMatch[1]
+      .replaceAll('&amp;', '&')
+      .replaceAll('&#39;', "'")
+      .replaceAll('&quot;', '"');
+    const metaMatch = /http-equiv="refresh"\s+content="0;url=([^"]+)"/.exec(body);
+    assert.ok(metaMatch, 'Meta refresh tag present in redirect HTML');
+    assert.equal(metaMatch[1], linkMatch[1]);
+    const jsMatch = /window\.location\.replace\(("[^"]+")\);/.exec(body);
+    assert.ok(jsMatch, 'JS window.location.replace present in redirect HTML');
+    assert.equal(JSON.parse(jsMatch[1].replaceAll('\\u003c', '<')), decodedUrl);
+    return new URL(decodedUrl);
+  };
 
   // 4. Wrong pairing passcode returns 403 and issues a fresh CSRF token
   const wrongPost = await fetch(`${baseUrl}/oauth/authorize`, {
@@ -524,7 +547,7 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
   const csrfRetry = /name="csrf_token"\s+value="([^"]+)"/.exec(retryHtml);
   assert.ok(csrfRetry);
 
-  // 5. Correct pairing passcode issues 303 See Other redirect with auth code and fallback HTML
+  // 5. Correct pairing passcode returns 200 HTML redirect page with auth code
   const okPost = await fetch(`${baseUrl}/oauth/authorize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -535,19 +558,17 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
-  assert.equal(okPost.status, 303);
-  const postCsp = okPost.headers.get('content-security-policy') || '';
-  assert.ok(!postCsp.includes('form-action'), '303 fallback CSP must not set form-action');
-  const location = new URL(okPost.headers.get('location'));
+  assert.equal(okPost.status, 200);
+  assert.equal(okPost.headers.get('content-security-policy'), null);
+  const redirectBody = await okPost.text();
+  assert.match(redirectBody, /Continue to Gemini/);
+  const location = extractRedirectUrl(redirectBody);
   assert.equal(location.origin + location.pathname, redirectUri);
   assert.equal(location.searchParams.get('state'), 'xyz-state');
   const code = location.searchParams.get('code');
   assert.ok(code);
-  const redirectBody = await okPost.text();
-  assert.match(redirectBody, /window\.location\.replace\(/);
-  assert.match(redirectBody, /Continue to Gemini/);
 
-  // Deny decision also returns 303 with error=access_denied
+  // Deny decision also returns 200 HTML redirect with error=access_denied
   const denyGet = await fetch(authUrl);
   const denyCsrf = /name="csrf_token"\s+value="([^"]+)"/.exec(await denyGet.text())[1];
   const denyPost = await fetch(`${baseUrl}/oauth/authorize`, {
@@ -559,8 +580,8 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
-  assert.equal(denyPost.status, 303);
-  const denyLocation = new URL(denyPost.headers.get('location'));
+  assert.equal(denyPost.status, 200);
+  const denyLocation = extractRedirectUrl(await denyPost.text());
   assert.equal(denyLocation.searchParams.get('error'), 'access_denied');
   assert.equal(denyLocation.searchParams.get('state'), 'xyz-state');
 
@@ -591,8 +612,8 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
-  assert.equal(okPost2.status, 303);
-  const code2 = new URL(okPost2.headers.get('location')).searchParams.get('code');
+  assert.equal(okPost2.status, 200);
+  const code2 = extractRedirectUrl(await okPost2.text()).searchParams.get('code');
 
   const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
     method: 'POST',
@@ -678,8 +699,8 @@ test('OAuth 2.1 DCR, redirect URI allowlist, Owner Pairing Passcode, PKCE S256, 
     }),
     redirect: 'manual',
   });
-  assert.equal(staticPost.status, 303);
-  const staticCode = new URL(staticPost.headers.get('location')).searchParams.get('code');
+  assert.equal(staticPost.status, 200);
+  const staticCode = extractRedirectUrl(await staticPost.text()).searchParams.get('code');
 
   const basicCreds = Buffer.from(
     `${encodeURIComponent(config.oauthClientId)}:${encodeURIComponent(config.oauthClientSecret)}`,

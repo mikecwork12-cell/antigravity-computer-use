@@ -364,6 +364,7 @@ export function createApp({ config, bridge }) {
       ok: true,
       service: 'antigravity-computer-use-mcp-bridge',
       version: VERSION,
+      ...(process.env.MCP_BOOT_ID ? { boot_id: process.env.MCP_BOOT_ID } : {}),
     });
   });
 
