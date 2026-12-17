@@ -1,0 +1,21 @@
+{
+  "name": "antigravity-computer-use-mcp-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Authenticated Streamable HTTP + OAuth 2.1 MCP bridge for Gemini Connected Apps over antigravity-computer-use",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "init-credentials": "node src/init-credentials.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.2.1",
+    "zod": "^3.25.76"
+  }
+}

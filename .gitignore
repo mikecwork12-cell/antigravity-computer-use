@@ -10,3 +10,12 @@ node_modules/
 
 server/liquidglass-host/bin/
 server/liquidglass-host/obj/
+
+.env
+.env.*
+!.env.example
+mcp-bridge/.env
+mcp-bridge/.env.*
+!mcp-bridge/.env.example
+mcp-bridge/node_modules/
+
